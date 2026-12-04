@@ -77,6 +77,68 @@ function createInviteToken() {
   return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value) {
+  return UUID_PATTERN.test(String(value || ""));
+}
+
+// Pasture note tables are created the first time the feature is used, the
+// same way cow lists are, so no separate database step is needed. The
+// result is remembered for as long as this Worker instance stays warm.
+let pastureNoteTablesReady = null;
+
+function ensurePastureNoteTables(sql) {
+  if (!pastureNoteTablesReady) {
+    pastureNoteTablesReady = (async () => {
+      await sql`
+        CREATE TABLE IF NOT EXISTS pasture_notes (
+          id UUID PRIMARY KEY,
+          farm_id UUID NOT NULL REFERENCES farms(id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          created_by TEXT,
+          created_by_name TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `;
+
+      await sql`
+        CREATE INDEX IF NOT EXISTS pasture_notes_farm_idx
+        ON pasture_notes (farm_id, created_at DESC)
+      `;
+
+      // calf_id is plain text (not a foreign key) so deleting a calf never
+      // fails because of a note. A link to a deleted calf is ignored.
+      await sql`
+        CREATE TABLE IF NOT EXISTS pasture_note_items (
+          id UUID PRIMARY KEY,
+          note_id UUID NOT NULL REFERENCES pasture_notes(id) ON DELETE CASCADE,
+          brand_number TEXT NOT NULL,
+          checked BOOLEAN NOT NULL DEFAULT FALSE,
+          checked_by_name TEXT,
+          calf_id TEXT,
+          added_by TEXT,
+          added_by_name TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `;
+
+      await sql`
+        CREATE UNIQUE INDEX IF NOT EXISTS pasture_note_items_brand_unique
+        ON pasture_note_items (note_id, LOWER(brand_number))
+      `;
+    })().catch((error) => {
+      pastureNoteTablesReady = null;
+      throw error;
+    });
+  }
+
+  return pastureNoteTablesReady;
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
@@ -225,10 +287,13 @@ if (pathname.startsWith("/api/")) {
         }
 
         const subscriptions = await sql`
-          SELECT id, endpoint, p256dh, auth_key
-          FROM push_subscriptions
-          WHERE farm_id = ${authContext.farmId}
-            AND auth_user_id <> ${authContext.userId}
+          SELECT ps.id, ps.endpoint, ps.p256dh, ps.auth_key
+          FROM push_subscriptions ps
+          JOIN farm_members fm
+            ON fm.farm_id = ps.farm_id
+           AND fm.auth_user_id = ps.auth_user_id
+          WHERE ps.farm_id = ${authContext.farmId}
+            AND ps.auth_user_id <> ${authContext.userId}
         `;
 
         if (!subscriptions.length) {
@@ -617,7 +682,286 @@ if (pathname.startsWith("/api/")) {
 
         return json({ ok: true, removed: removed.length > 0 });
       }
-      
+
+      // ================================================================
+      // PASTURE NOTES
+      // Quick shared notes of cow brand numbers written in the pasture
+      // (for example, cows that just calved). The app creates note and item
+      // IDs itself so entries typed offline can be sent later without
+      // creating duplicates.
+      // ================================================================
+      const pastureNotesMatch = pathname.match(
+        /^\/api\/pasture-notes(?:\/([^/]+)(?:\/items(?:\/([^/]+))?)?)?$/
+      );
+
+      if (pastureNotesMatch) {
+        await ensurePastureNoteTables(sql);
+
+        const noteId = pastureNotesMatch[1]
+          ? decodeURIComponent(pastureNotesMatch[1])
+          : null;
+        const isItems = pathname.includes("/items");
+        const itemId = pastureNotesMatch[2]
+          ? decodeURIComponent(pastureNotesMatch[2])
+          : null;
+
+        if ((noteId && !isUuid(noteId)) || (itemId && !isUuid(itemId))) {
+          return json({ ok: false, error: "Not found" }, 404);
+        }
+
+        const readBody = async () => {
+          try {
+            return await request.json();
+          } catch {
+            return null;
+          }
+        };
+
+        const findNote = async () => {
+          const rows = await sql`
+            SELECT id, title
+            FROM pasture_notes
+            WHERE id = ${noteId}
+              AND farm_id = ${authContext.farmId}
+            LIMIT 1
+          `;
+          return rows[0] || null;
+        };
+
+        // GET /api/pasture-notes
+        if (!noteId && request.method === "GET") {
+          const notes = await sql`
+            SELECT id, title, created_by_name, created_at, updated_at
+            FROM pasture_notes
+            WHERE farm_id = ${authContext.farmId}
+            ORDER BY created_at DESC
+            LIMIT 200
+          `;
+
+          const items = await sql`
+            SELECT
+              i.id,
+              i.note_id,
+              i.brand_number,
+              i.checked,
+              i.checked_by_name,
+              i.added_by_name,
+              i.created_at,
+              i.updated_at,
+              CASE WHEN ca.id IS NULL THEN NULL ELSE i.calf_id END AS calf_id
+            FROM pasture_note_items i
+            JOIN pasture_notes n ON n.id = i.note_id
+            LEFT JOIN calves ca ON ca.id::text = i.calf_id
+            WHERE n.farm_id = ${authContext.farmId}
+            ORDER BY i.created_at ASC, i.id ASC
+          `;
+
+          const byNote = new Map();
+          for (const item of items) {
+            if (!byNote.has(item.note_id)) byNote.set(item.note_id, []);
+            byNote.get(item.note_id).push(item);
+          }
+
+          return json({
+            ok: true,
+            notes: notes.map((note) => ({
+              ...note,
+              items: byNote.get(note.id) || [],
+            })),
+          });
+        }
+
+        // POST /api/pasture-notes   body: { id, title }
+        if (!noteId && request.method === "POST") {
+          const body = await readBody();
+          if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+
+          const id = String(body.id || "").trim() || crypto.randomUUID();
+          if (!isUuid(id)) return json({ ok: false, error: "Invalid note id" }, 400);
+
+          const title = String(body.title || "").trim().slice(0, 100) || "Pasture note";
+
+          const inserted = await sql`
+            INSERT INTO pasture_notes (id, farm_id, title, created_by, created_by_name)
+            VALUES (${id}, ${authContext.farmId}, ${title}, ${authContext.userId}, ${authContext.displayName})
+            ON CONFLICT (id) DO NOTHING
+            RETURNING id, title, created_by_name, created_at, updated_at
+          `;
+
+          if (!inserted.length) {
+            // Already sent earlier (for example, a retry after a dropped
+            // connection). Only report success if it is this farm's note.
+            const existing = await sql`
+              SELECT id, title, created_by_name, created_at, updated_at
+              FROM pasture_notes
+              WHERE id = ${id} AND farm_id = ${authContext.farmId}
+            `;
+            if (!existing.length) return json({ ok: false, error: "Invalid note id" }, 409);
+            return json({ ok: true, note: { ...existing[0], items: [] } });
+          }
+
+          await logActivity({
+            entityType: "pasture_note",
+            entityId: id,
+            action: "create",
+            description: `${authContext.displayName} started pasture note ${title}`,
+            details: { title },
+          });
+
+          return json({ ok: true, note: { ...inserted[0], items: [] } }, 201);
+        }
+
+        if (noteId && !isItems) {
+          const note = await findNote();
+          if (!note) return json({ ok: false, error: "Note not found" }, 404);
+
+          // PUT /api/pasture-notes/:id   body: { title }
+          if (request.method === "PUT") {
+            const body = await readBody();
+            if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+            const title = String(body.title || "").trim().slice(0, 100);
+            if (!title) return json({ ok: false, error: "Title is required" }, 400);
+
+            const updated = await sql`
+              UPDATE pasture_notes
+              SET title = ${title}, updated_at = NOW()
+              WHERE id = ${noteId} AND farm_id = ${authContext.farmId}
+              RETURNING id, title, created_by_name, created_at, updated_at
+            `;
+            return json({ ok: true, note: updated[0] });
+          }
+
+          // DELETE /api/pasture-notes/:id
+          // Calves already saved from the note are kept.
+          if (request.method === "DELETE") {
+            await sql`
+              DELETE FROM pasture_notes
+              WHERE id = ${noteId} AND farm_id = ${authContext.farmId}
+            `;
+
+            await logActivity({
+              entityType: "pasture_note",
+              entityId: noteId,
+              action: "delete",
+              description: `${authContext.displayName} deleted pasture note ${note.title}`,
+              details: { title: note.title },
+            });
+
+            return json({ ok: true, deleted: { id: noteId } });
+          }
+        }
+
+        if (noteId && isItems) {
+          const note = await findNote();
+          if (!note) return json({ ok: false, error: "Note not found" }, 404);
+
+          // POST /api/pasture-notes/:id/items   body: { id, brand_number }
+          if (!itemId && request.method === "POST") {
+            const body = await readBody();
+            if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+
+            const id = String(body.id || "").trim() || crypto.randomUUID();
+            if (!isUuid(id)) return json({ ok: false, error: "Invalid item id" }, 400);
+
+            const brandNumber = String(body.brand_number || "").trim().slice(0, 40);
+            if (!brandNumber) return json({ ok: false, error: "Brand number is required" }, 400);
+
+            const inserted = await sql`
+              INSERT INTO pasture_note_items (
+                id, note_id, brand_number, added_by, added_by_name
+              ) VALUES (
+                ${id}, ${noteId}, ${brandNumber},
+                ${authContext.userId}, ${authContext.displayName}
+              )
+              ON CONFLICT DO NOTHING
+              RETURNING id, note_id, brand_number, checked, checked_by_name,
+                        added_by_name, calf_id, created_at, updated_at
+            `;
+
+            if (inserted.length) {
+              await sql`UPDATE pasture_notes SET updated_at = NOW() WHERE id = ${noteId}`;
+            }
+
+            // Either this exact item was sent before, or someone else
+            // already wrote the same number on this note.
+            return json({
+              ok: true,
+              already_on_note: inserted.length === 0,
+              item: inserted[0] || null,
+            }, inserted.length ? 201 : 200);
+          }
+
+          if (itemId) {
+            const itemRows = await sql`
+              SELECT id, brand_number, checked, calf_id
+              FROM pasture_note_items
+              WHERE id = ${itemId} AND note_id = ${noteId}
+              LIMIT 1
+            `;
+            if (!itemRows.length) return json({ ok: false, error: "Item not found" }, 404);
+            const item = itemRows[0];
+
+            // PUT /api/pasture-notes/:id/items/:itemId
+            // body: { checked?, brand_number? }
+            if (request.method === "PUT") {
+              const body = await readBody();
+              if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+
+              let brandNumber = item.brand_number;
+              if (body.brand_number !== undefined) {
+                brandNumber = String(body.brand_number || "").trim().slice(0, 40);
+                if (!brandNumber) {
+                  return json({ ok: false, error: "Brand number is required" }, 400);
+                }
+                if (item.calf_id && brandNumber !== item.brand_number) {
+                  return json(
+                    { ok: false, error: "A calf was already saved for this number, so it can't be changed" },
+                    409
+                  );
+                }
+              }
+
+              const checked = body.checked !== undefined
+                ? body.checked === true
+                : Boolean(item.checked);
+
+              let updated;
+              try {
+                updated = await sql`
+                  UPDATE pasture_note_items
+                  SET
+                    brand_number = ${brandNumber},
+                    checked = ${checked},
+                    checked_by_name = ${checked ? authContext.displayName : null},
+                    updated_at = NOW()
+                  WHERE id = ${itemId} AND note_id = ${noteId}
+                  RETURNING id, note_id, brand_number, checked, checked_by_name,
+                            added_by_name, calf_id, created_at, updated_at
+                `;
+              } catch (error) {
+                if (String(error?.code) === "23505") {
+                  return json({ ok: false, error: "That number is already on this note" }, 409);
+                }
+                throw error;
+              }
+
+              return json({ ok: true, item: updated[0] });
+            }
+
+            // DELETE /api/pasture-notes/:id/items/:itemId
+            if (request.method === "DELETE") {
+              await sql`
+                DELETE FROM pasture_note_items
+                WHERE id = ${itemId} AND note_id = ${noteId}
+              `;
+              return json({ ok: true, deleted: { id: itemId } });
+            }
+          }
+        }
+
+        return json({ ok: false, error: "Not found" }, 404);
+      }
+
 // ================================================================
 // FARM INVITES - PUBLIC / PRE-MEMBERSHIP ROUTES
 // ================================================================
@@ -1277,6 +1621,13 @@ if (pathname === "/auth-test" && request.method === "GET") {
           RETURNING id, auth_user_id, display_name, role
         `;
 
+        // Stop Farm Chat notifications on the removed person's devices.
+        await sql`
+          DELETE FROM push_subscriptions
+          WHERE farm_id = ${authContext.farmId}
+            AND auth_user_id = ${target.auth_user_id}
+        `;
+
         return json({ ok: true, deleted: deleted[0] });
       }
 
@@ -1642,8 +1993,8 @@ if (pathname === "/auth-test" && request.method === "GET") {
           WHERE farm_id = ${farm.id}
           ORDER BY
             CASE
-              WHEN brand_number ~ '^[0-9]+$'
-              THEN brand_number::integer
+              WHEN brand_number ~ '^[0-9]{1,18}$'
+              THEN brand_number::bigint
               ELSE NULL
             END,
             brand_number
@@ -2270,7 +2621,45 @@ if (ownerId) {
         const calfId = crypto.randomUUID();
         const now = new Date().toISOString();
 
-        const inserted = await sql`
+        // Optional: this calf is being saved from a pasture note. Claim the
+        // note entry first so two phones can't save the same calf twice.
+        const noteItemId = String(body.pasture_note_item_id || "").trim();
+        let claimedNoteItem = false;
+
+        if (noteItemId) {
+          if (!isUuid(noteItemId)) {
+            return json({ ok: false, error: "Pasture note entry not found" }, 404);
+          }
+
+          await ensurePastureNoteTables(sql);
+
+          const claimed = await sql`
+            UPDATE pasture_note_items i
+            SET calf_id = ${calfId}, checked = TRUE, updated_at = NOW()
+            FROM pasture_notes n
+            WHERE i.id = ${noteItemId}
+              AND n.id = i.note_id
+              AND n.farm_id = ${farm.id}
+              AND LOWER(i.brand_number) = LOWER(${cow[0].brand_number})
+              AND (
+                i.calf_id IS NULL
+                OR NOT EXISTS (SELECT 1 FROM calves ca WHERE ca.id::text = i.calf_id)
+              )
+            RETURNING i.id
+          `;
+
+          if (!claimed.length) {
+            return json(
+              { ok: false, error: `A calf was already saved for cow ${cow[0].brand_number} from this note` },
+              409
+            );
+          }
+          claimedNoteItem = true;
+        }
+
+        let inserted;
+        try {
+          inserted = await sql`
           INSERT INTO calves (
             id,
             cow_id,
@@ -2310,6 +2699,21 @@ if (ownerId) {
             created_at,
             updated_at
         `;
+        } catch (error) {
+          if (claimedNoteItem) {
+            // Give the note entry back so the calf can be saved again.
+            try {
+              await sql`
+                UPDATE pasture_note_items
+                SET calf_id = NULL, updated_at = NOW()
+                WHERE id = ${noteItemId} AND calf_id = ${calfId}
+              `;
+            } catch (releaseError) {
+              console.error("Could not release pasture note entry:", releaseError);
+            }
+          }
+          throw error;
+        }
 
         await logActivity({
           entityType: "calf",
@@ -3028,8 +3432,7 @@ if (ownerId) {
       return json(
         {
           ok: false,
-          error: "Internal server error",
-          message: error?.message || "Unknown error",
+          error: "Something went wrong on the server. Please try again.",
         },
         500
       );
