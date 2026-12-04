@@ -12,8 +12,96 @@ const neonJWKS = createRemoteJWKSet(
   new URL(NEON_JWKS_URL)
 );
 
-async function verifyAuth(request) {
+// --------------------------------
+// Device logins ("stay signed in")
+// After a normal sign-in, the app asks for a device login token and keeps it
+// on the phone. The token never expires on its own (only if the phone goes a
+// whole year without opening the app), so people stay signed in even when the
+// Neon Auth session runs out. Only a hash of the token is stored here, and
+// logging out deletes it. Farm access is still checked on every request, so
+// a removed member's device login can't read anything.
+// --------------------------------
+const DEVICE_LOGIN_MAX_IDLE_DAYS = 365;
+let deviceLoginTableReady = null;
+
+function ensureDeviceLoginTable(sql) {
+  if (!deviceLoginTableReady) {
+    deviceLoginTableReady = (async () => {
+      await sql`
+        CREATE TABLE IF NOT EXISTS device_logins (
+          id UUID PRIMARY KEY,
+          token_hash TEXT NOT NULL UNIQUE,
+          auth_user_id TEXT NOT NULL,
+          user_name TEXT,
+          user_email TEXT,
+          device_label TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS device_logins_user_idx
+        ON device_logins (auth_user_id)
+      `;
+    })().catch((error) => {
+      deviceLoginTableReady = null;
+      throw error;
+    });
+  }
+  return deviceLoginTableReady;
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function newDeviceToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function verifyDeviceLogin(sql, token) {
+  if (!sql || !/^[A-Za-z0-9_-]{40,64}$/.test(token)) return null;
+  await ensureDeviceLoginTable(sql);
+  const tokenHash = await sha256Hex(token);
+  const rows = await sql`
+    SELECT id, auth_user_id, user_name, user_email, last_used_at
+    FROM device_logins
+    WHERE token_hash = ${tokenHash}
+      AND last_used_at > NOW() - (${DEVICE_LOGIN_MAX_IDLE_DAYS} * INTERVAL '1 day')
+    LIMIT 1
+  `;
+  if (!rows.length) return null;
+  const row = rows[0];
+
+  // Note the last use at most once an hour.
+  if (Date.now() - new Date(row.last_used_at).getTime() > 60 * 60 * 1000) {
+    await sql`UPDATE device_logins SET last_used_at = NOW() WHERE id = ${row.id}`;
+  }
+
+  return {
+    sub: row.auth_user_id,
+    name: row.user_name || undefined,
+    email: row.user_email || undefined,
+    viaDevice: true,
+    deviceLoginId: row.id,
+  };
+}
+
+async function verifyAuth(request, sql = null) {
   const authorization = request.headers.get("Authorization") || "";
+
+  if (authorization.startsWith("Device ")) {
+    try {
+      return await verifyDeviceLogin(sql, authorization.slice(7).trim());
+    } catch (error) {
+      console.error("Device login check failed:", error);
+      return null;
+    }
+  }
 
   if (!authorization.startsWith("Bearer ")) {
     return null;
@@ -161,7 +249,7 @@ export default {
 let authContext = null;
 
 if (pathname.startsWith("/api/")) {
-  const auth = await verifyAuth(request);
+  const auth = await verifyAuth(request, sql);
 
   if (!auth?.sub) {
     return json(
@@ -195,6 +283,10 @@ if (pathname.startsWith("/api/")) {
       "User",
     role: membership.role,
     farmName: membership.farm_name,
+    viaDevice: Boolean(auth.viaDevice),
+    deviceLoginId: auth.deviceLoginId || null,
+    userName: auth.name || null,
+    userEmail: auth.email || null,
   };
 }
       // --------------------------------
@@ -683,6 +775,48 @@ if (pathname.startsWith("/api/")) {
         return json({ ok: true, removed: removed.length > 0 });
       }
 
+      // POST /api/device-login
+      // Called right after a normal sign-in. Returns a token the app keeps so
+      // the person stays signed in. Only a real sign-in can create one.
+      if (pathname === "/api/device-login" && request.method === "POST") {
+        if (authContext.viaDevice) {
+          return json({ ok: false, error: "Sign in with your password to add a device" }, 403);
+        }
+        await ensureDeviceLoginTable(sql);
+
+        let body = {};
+        try { body = await request.json(); } catch { body = {}; }
+
+        const token = newDeviceToken();
+        const tokenHash = await sha256Hex(token);
+        await sql`
+          INSERT INTO device_logins (id, token_hash, auth_user_id, user_name, user_email, device_label)
+          VALUES (
+            ${crypto.randomUUID()}, ${tokenHash}, ${authContext.userId},
+            ${authContext.userName}, ${authContext.userEmail},
+            ${String(body.device_label || "").slice(0, 120) || null}
+          )
+        `;
+
+        return json({
+          ok: true,
+          token,
+          user: {
+            id: authContext.userId,
+            name: authContext.userName,
+            email: authContext.userEmail,
+          },
+        }, 201);
+      }
+
+      // DELETE /api/device-login   (log out this phone)
+      if (pathname === "/api/device-login" && request.method === "DELETE") {
+        if (authContext.deviceLoginId) {
+          await sql`DELETE FROM device_logins WHERE id = ${authContext.deviceLoginId}`;
+        }
+        return json({ ok: true });
+      }
+
       // ================================================================
       // PASTURE NOTES
       // Quick shared notes of cow brand numbers written in the pasture
@@ -1020,7 +1154,7 @@ if (pathname === "/invite-info" && request.method === "GET") {
 // Requires a valid Neon Auth JWT, but does not require existing farm access.
 // --------------------------------
 if (pathname === "/invite-accept" && request.method === "POST") {
-  const auth = await verifyAuth(request);
+  const auth = await verifyAuth(request, sql);
 
   if (!auth?.sub) {
     return json({ ok: false, error: "Not authenticated" }, 401);
@@ -1149,7 +1283,7 @@ if (pathname === "/invite-accept" && request.method === "POST") {
 // GET /auth-test
 // --------------------------------
 if (pathname === "/auth-test" && request.method === "GET") {
-  const auth = await verifyAuth(request);
+  const auth = await verifyAuth(request, sql);
 
   if (!auth) {
     return json(
@@ -1626,6 +1760,13 @@ if (pathname === "/auth-test" && request.method === "GET") {
           DELETE FROM push_subscriptions
           WHERE farm_id = ${authContext.farmId}
             AND auth_user_id = ${target.auth_user_id}
+        `;
+
+        // Sign the removed person out of their phones.
+        await ensureDeviceLoginTable(sql);
+        await sql`
+          DELETE FROM device_logins
+          WHERE auth_user_id = ${target.auth_user_id}
         `;
 
         return json({ ok: true, deleted: deleted[0] });
