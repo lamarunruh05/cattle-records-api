@@ -172,6 +172,66 @@ function isUuid(value) {
   return UUID_PATTERN.test(String(value || ""));
 }
 
+// "brand" or "tag": what this farm calls the number on a cow.
+function normalizeIdLabel(value) {
+  const label = String(value || "").trim().toLowerCase();
+  return label === "brand" || label === "tag" ? label : null;
+}
+
+// Farm settings, terms, blocking and reports. Added the first time one of
+// those routes is used, the same way as the other tables below.
+let appTablesReady = null;
+
+function ensureAppTables(sql) {
+  if (!appTablesReady) {
+    appTablesReady = (async () => {
+      const columns = await sql`
+        SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND ((table_name = 'farms' AND column_name = 'id_label')
+            OR (table_name = 'farm_members' AND column_name = 'terms_accepted_at'))
+      `;
+      if (!columns.some((c) => c.column_name === "id_label")) {
+        await sql`ALTER TABLE farms ADD COLUMN IF NOT EXISTS id_label TEXT NOT NULL DEFAULT 'brand'`;
+      }
+      if (!columns.some((c) => c.column_name === "terms_accepted_at")) {
+        await sql`ALTER TABLE farm_members ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ`;
+      }
+      await sql`
+        CREATE TABLE IF NOT EXISTS user_blocks (
+          farm_id UUID NOT NULL REFERENCES farms(id) ON DELETE CASCADE,
+          blocker_id TEXT NOT NULL,
+          blocked_id TEXT NOT NULL,
+          blocked_name TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (farm_id, blocker_id, blocked_id)
+        )
+      `;
+      await sql`
+        CREATE TABLE IF NOT EXISTS message_reports (
+          id UUID PRIMARY KEY,
+          farm_id UUID NOT NULL REFERENCES farms(id) ON DELETE CASCADE,
+          message_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          reporter_id TEXT NOT NULL,
+          reporter_name TEXT,
+          reported_user_id TEXT,
+          reported_name TEXT,
+          message_text TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          resolved_at TIMESTAMPTZ,
+          UNIQUE (message_id, reporter_id)
+        )
+      `;
+    })().catch((error) => {
+      appTablesReady = null;
+      throw error;
+    });
+  }
+  return appTablesReady;
+}
+
 // Pasture note tables are created the first time the feature is used, the
 // same way cow lists are, so no separate database step is needed. The
 // result is remembered for as long as this Worker instance stays warm.
@@ -240,12 +300,6 @@ export default {
       const sql = neon(env.DATABASE_URL);
       const url = new URL(request.url);
       const pathname = url.pathname;
-      if (request.method === "OPTIONS") {
-  return new Response(null, {
-    status: 204,
-    headers: corsHeaders(),
-  });
-      }
 let authContext = null;
 
 if (pathname.startsWith("/api/")) {
@@ -378,6 +432,7 @@ if (pathname.startsWith("/api/")) {
           return;
         }
 
+        await ensureAppTables(sql);
         const subscriptions = await sql`
           SELECT ps.id, ps.endpoint, ps.p256dh, ps.auth_key
           FROM push_subscriptions ps
@@ -386,6 +441,12 @@ if (pathname.startsWith("/api/")) {
            AND fm.auth_user_id = ps.auth_user_id
           WHERE ps.farm_id = ${authContext.farmId}
             AND ps.auth_user_id <> ${authContext.userId}
+            AND NOT EXISTS (
+              SELECT 1 FROM user_blocks b
+              WHERE b.farm_id = ps.farm_id
+                AND b.blocker_id = ps.auth_user_id::text
+                AND b.blocked_id = ${authContext.userId}
+            )
         `;
 
         if (!subscriptions.length) {
@@ -502,6 +563,356 @@ if (pathname.startsWith("/api/")) {
           LIMIT 1
         `;
         return rows[0] || null;
+      }
+
+      // ================================================================
+      // NEW FARM + ACCOUNT ROUTES
+      // For signed-in people; farm access is not required.
+      // ================================================================
+
+      // POST /farm-create
+      // body: { name, id_label: "brand"|"tag", display_name, accept_terms }
+      // Someone who just signed up starts their own farm and is its admin.
+      if (pathname === "/farm-create" && request.method === "POST") {
+        const auth = await verifyAuth(request, sql);
+        if (!auth?.sub) return json({ ok: false, error: "Not authenticated" }, 401);
+
+        let body;
+        try { body = await request.json(); } catch {
+          return json({ ok: false, error: "Invalid JSON body" }, 400);
+        }
+
+        const name = String(body.name || "").trim().slice(0, 100);
+        if (!name) return json({ ok: false, error: "Farm name is required" }, 400);
+        const idLabel = normalizeIdLabel(body.id_label);
+        if (!idLabel) return json({ ok: false, error: "Choose brand or tag" }, 400);
+        if (body.accept_terms !== true) {
+          return json({ ok: false, error: "Please accept the terms to continue" }, 400);
+        }
+
+        const userId = String(auth.sub);
+        const displayName =
+          String(body.display_name || auth.name || "User").trim().slice(0, 100) || "User";
+
+        await ensureAppTables(sql);
+
+        const created = await sql`
+          WITH new_farm AS (
+            INSERT INTO farms (id, name, id_label)
+            SELECT ${crypto.randomUUID()}::uuid, ${name}::text, ${idLabel}::text
+            WHERE NOT EXISTS (
+              SELECT 1 FROM farm_members WHERE auth_user_id = ${userId}
+            )
+            RETURNING id, name, id_label
+          ), new_member AS (
+            INSERT INTO farm_members (
+              id, farm_id, auth_user_id, display_name, role, created_at, terms_accepted_at
+            )
+            SELECT ${crypto.randomUUID()}::uuid, id, ${userId}, ${displayName}, 'admin', NOW(), NOW()
+            FROM new_farm
+            RETURNING id
+          )
+          SELECT new_farm.id, new_farm.name, new_farm.id_label
+          FROM new_farm, new_member
+        `;
+
+        if (!created.length) {
+          return json({ ok: false, error: "This account already belongs to a farm" }, 409);
+        }
+        return json({ ok: true, farm: created[0] }, 201);
+      }
+
+      // POST /account-delete
+      // Deletes the login and everything personal. The app asks for the
+      // password again first, so a "stay signed in" phone login is refused.
+      // Everything runs in one transaction: it all happens or none of it does.
+      if (pathname === "/account-delete" && request.method === "POST") {
+        const auth = await verifyAuth(request, sql);
+        if (!auth?.sub) return json({ ok: false, error: "Not authenticated" }, 401);
+        if (auth.viaDevice) {
+          return json({ ok: false, error: "Enter your password to delete your account" }, 403);
+        }
+
+        const userId = String(auth.sub);
+        await ensureAppTables(sql);
+        await ensureDeviceLoginTable(sql);
+        await ensurePastureNoteTables(sql);
+        await ensureCowListTables();
+
+        const membership = await getFarmForUser(userId);
+        const farmId = membership?.farm_id || null;
+        const name = membership?.display_name || "";
+        const others = farmId
+          ? await sql`
+              SELECT id, role FROM farm_members
+              WHERE farm_id = ${farmId} AND auth_user_id <> ${userId}
+              ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at
+            `
+          : [];
+        const deleteFarm = Boolean(farmId) && !others.length;
+
+        const photos = deleteFarm
+          ? await sql`SELECT photo_url FROM farm_messages WHERE farm_id = ${farmId} AND photo_url IS NOT NULL`
+          : await sql`SELECT photo_url FROM farm_messages WHERE auth_user_id = ${userId} AND photo_url IS NOT NULL`;
+
+        const steps = [];
+        if (deleteFarm) {
+          // Last person on the farm: the farm and all its records go too.
+          steps.push(
+            sql`DELETE FROM message_reports WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM user_blocks WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM cow_lists WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM pasture_notes WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM calves WHERE cow_id IN (SELECT id FROM cows WHERE farm_id = ${farmId})`,
+            sql`DELETE FROM cows WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM owners WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM activity_log WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM farm_messages WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM push_subscriptions WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM farm_invites WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM farm_members WHERE farm_id = ${farmId}`,
+            sql`DELETE FROM farms WHERE id = ${farmId}`
+          );
+        } else if (farmId) {
+          // The farm keeps its cattle records, without this person's name.
+          const gone = "Former member";
+          if (!others.some((m) => m.role === "admin")) {
+            steps.push(sql`UPDATE farm_members SET role = 'admin' WHERE id = ${others[0].id}`);
+          }
+          steps.push(
+            sql`UPDATE cows SET created_by = ${gone} WHERE farm_id = ${farmId} AND created_by = ${name}`,
+            sql`UPDATE calves SET created_by = ${gone}
+                WHERE created_by = ${name}
+                  AND cow_id IN (SELECT id FROM cows WHERE farm_id = ${farmId})`,
+            sql`UPDATE cow_lists SET created_by = NULL, created_by_name = ${gone}
+                WHERE farm_id = ${farmId} AND created_by = ${userId}`,
+            sql`UPDATE cow_list_items SET added_by = NULL, added_by_name = ${gone} WHERE added_by = ${userId}`,
+            sql`UPDATE pasture_notes SET created_by = NULL, created_by_name = ${gone}
+                WHERE farm_id = ${farmId} AND created_by = ${userId}`,
+            sql`UPDATE pasture_note_items SET checked_by_name = ${gone}
+                WHERE checked_by_name = ${name}
+                  AND note_id IN (SELECT id FROM pasture_notes WHERE farm_id = ${farmId})`,
+            sql`UPDATE pasture_note_items SET added_by = NULL, added_by_name = ${gone} WHERE added_by = ${userId}`
+          );
+        }
+
+        // Anything left under this login, including on farms they left before.
+        steps.push(
+          sql`UPDATE activity_log
+              SET description = CASE
+                    WHEN LEFT(description, LENGTH(display_name) + 1) = display_name || ' '
+                    THEN 'Former member' || SUBSTRING(description FROM LENGTH(display_name) + 1)
+                    ELSE description END,
+                  display_name = 'Former member',
+                  auth_user_id = 'deleted'
+              WHERE auth_user_id = ${userId}`,
+          sql`DELETE FROM message_reports
+              WHERE reporter_id = ${userId} OR reported_user_id = ${userId}`,
+          sql`DELETE FROM user_blocks WHERE blocker_id = ${userId} OR blocked_id = ${userId}`,
+          sql`DELETE FROM farm_messages WHERE auth_user_id = ${userId}`,
+          sql`DELETE FROM push_subscriptions WHERE auth_user_id = ${userId}`,
+          sql`DELETE FROM farm_invites WHERE created_by = ${userId} OR accepted_by = ${userId}`,
+          sql`DELETE FROM device_logins WHERE auth_user_id = ${userId}`,
+          sql`DELETE FROM farm_members WHERE auth_user_id = ${userId}`,
+          // The login itself (Neon Auth keeps it in this same database).
+          sql`DELETE FROM neon_auth.session WHERE "userId"::text = ${userId}`,
+          sql`DELETE FROM neon_auth.account WHERE "userId"::text = ${userId}`,
+          sql`DELETE FROM neon_auth."user" WHERE id::text = ${userId}`
+        );
+
+        await sql.transaction(steps);
+
+        if (env.PHOTOS) {
+          await Promise.all(photos.map((p) =>
+            env.PHOTOS.delete(p.photo_url).catch((error) =>
+              console.error("R2 photo delete failed:", error))
+          ));
+        }
+        return json({ ok: true, farm_deleted: deleteFarm });
+      }
+
+      // ================================================================
+      // FARM SETTINGS, TERMS, BLOCKING AND REPORTS
+      // ================================================================
+
+      // GET /api/farm
+      // The farm's shared name and whether it uses brands or tags, plus what
+      // this person needs to know about their own account.
+      if (pathname === "/api/farm" && request.method === "GET") {
+        await ensureAppTables(sql);
+        const rows = await sql`
+          SELECT f.id, f.name, f.id_label, fm.terms_accepted_at
+          FROM farms f
+          JOIN farm_members fm
+            ON fm.farm_id = f.id AND fm.auth_user_id = ${authContext.userId}
+          WHERE f.id = ${authContext.farmId}
+          LIMIT 1
+        `;
+        if (!rows.length) return json({ ok: false, error: "No farm found" }, 404);
+        const people = await sql`
+          SELECT COUNT(*)::int AS count FROM farm_members WHERE farm_id = ${authContext.farmId}
+        `;
+        const blocked = await sql`
+          SELECT blocked_id AS user_id, blocked_name AS name
+          FROM user_blocks
+          WHERE farm_id = ${authContext.farmId} AND blocker_id = ${authContext.userId}
+          ORDER BY LOWER(blocked_name)
+        `;
+        return json({
+          ok: true,
+          farm: { id: rows[0].id, name: rows[0].name, id_label: rows[0].id_label },
+          me: {
+            user_id: authContext.userId,
+            display_name: authContext.displayName,
+            role: authContext.role,
+            terms_accepted: Boolean(rows[0].terms_accepted_at),
+          },
+          people: people[0].count,
+          blocked,
+        });
+      }
+
+      // PUT /api/farm   (admin only)   body: { name?, id_label? }
+      if (pathname === "/api/farm" && request.method === "PUT") {
+        if (authContext.role !== "admin") {
+          return json({ ok: false, error: "Admin access required" }, 403);
+        }
+        let body;
+        try { body = await request.json(); } catch {
+          return json({ ok: false, error: "Invalid JSON body" }, 400);
+        }
+        const name = body.name === undefined
+          ? authContext.farmName
+          : String(body.name || "").trim().slice(0, 100);
+        if (!name) return json({ ok: false, error: "Farm name is required" }, 400);
+        const idLabel = body.id_label === undefined ? null : normalizeIdLabel(body.id_label);
+        if (body.id_label !== undefined && !idLabel) {
+          return json({ ok: false, error: "Choose brand or tag" }, 400);
+        }
+        await ensureAppTables(sql);
+        const updated = await sql`
+          UPDATE farms
+          SET name = ${name}, id_label = COALESCE(${idLabel}::text, id_label)
+          WHERE id = ${authContext.farmId}
+          RETURNING id, name, id_label
+        `;
+        return json({ ok: true, farm: updated[0] });
+      }
+
+      // POST /api/terms   (accept the terms of use before using Farm Chat)
+      if (pathname === "/api/terms" && request.method === "POST") {
+        await ensureAppTables(sql);
+        await sql`
+          UPDATE farm_members SET terms_accepted_at = COALESCE(terms_accepted_at, NOW())
+          WHERE farm_id = ${authContext.farmId} AND auth_user_id = ${authContext.userId}
+        `;
+        return json({ ok: true });
+      }
+
+      // POST /api/blocks   body: { user_id }
+      // Hides someone's Farm Chat messages and notifications from this person.
+      if (pathname === "/api/blocks" && request.method === "POST") {
+        let body;
+        try { body = await request.json(); } catch {
+          return json({ ok: false, error: "Invalid JSON body" }, 400);
+        }
+        const blockedId = String(body.user_id || "").trim();
+        if (!blockedId || blockedId === authContext.userId) {
+          return json({ ok: false, error: "You can't block this person" }, 400);
+        }
+        await ensureAppTables(sql);
+        // Must be someone from this farm, now or in its chat history.
+        const known = await sql`
+          SELECT display_name FROM farm_members
+          WHERE farm_id = ${authContext.farmId} AND auth_user_id = ${blockedId}
+          UNION ALL
+          SELECT display_name FROM farm_messages
+          WHERE farm_id = ${authContext.farmId} AND auth_user_id = ${blockedId}
+          LIMIT 1
+        `;
+        if (!known.length) return json({ ok: false, error: "Person not found" }, 404);
+        await sql`
+          INSERT INTO user_blocks (farm_id, blocker_id, blocked_id, blocked_name)
+          VALUES (${authContext.farmId}, ${authContext.userId}, ${blockedId}, ${known[0].display_name || "User"})
+          ON CONFLICT (farm_id, blocker_id, blocked_id) DO NOTHING
+        `;
+        return json({ ok: true });
+      }
+
+      // DELETE /api/blocks/:userId
+      const blockMatch = pathname.match(/^\/api\/blocks\/([^/]+)$/);
+      if (blockMatch && request.method === "DELETE") {
+        await ensureAppTables(sql);
+        await sql`
+          DELETE FROM user_blocks
+          WHERE farm_id = ${authContext.farmId}
+            AND blocker_id = ${authContext.userId}
+            AND blocked_id = ${decodeURIComponent(blockMatch[1])}
+        `;
+        return json({ ok: true });
+      }
+
+      // POST /api/messages/:id/report   body: { kind: "message"|"person", reason }
+      // The message disappears for the reporter; farm admins see the report.
+      const reportMatch = pathname.match(/^\/api\/messages\/([^/]+)\/report$/);
+      if (reportMatch && request.method === "POST") {
+        let body = {};
+        try { body = await request.json(); } catch { body = {}; }
+        const kind = body.kind === "person" ? "person" : "message";
+        const reason = String(body.reason || "").trim().slice(0, 300) || "Not given";
+        const messageId = decodeURIComponent(reportMatch[1]);
+        const rows = await sql`
+          SELECT id, auth_user_id, display_name, message_text
+          FROM farm_messages
+          WHERE id::text = ${messageId} AND farm_id = ${authContext.farmId}
+          LIMIT 1
+        `;
+        if (!rows.length) return json({ ok: false, error: "Message not found" }, 404);
+        await ensureAppTables(sql);
+        await sql`
+          INSERT INTO message_reports (
+            id, farm_id, message_id, kind, reason, reporter_id, reporter_name,
+            reported_user_id, reported_name, message_text
+          ) VALUES (
+            ${crypto.randomUUID()}, ${authContext.farmId}, ${messageId}, ${kind}, ${reason},
+            ${authContext.userId}, ${authContext.displayName},
+            ${rows[0].auth_user_id}, ${rows[0].display_name}, ${rows[0].message_text}
+          )
+          ON CONFLICT (message_id, reporter_id) DO UPDATE
+          SET kind = EXCLUDED.kind, reason = EXCLUDED.reason
+        `;
+        return json({ ok: true }, 201);
+      }
+
+      // GET /api/reports   (admin only)
+      if (pathname === "/api/reports" && request.method === "GET") {
+        if (authContext.role !== "admin") {
+          return json({ ok: false, error: "Admin access required" }, 403);
+        }
+        await ensureAppTables(sql);
+        const reports = await sql`
+          SELECT id, message_id, kind, reason, reporter_name, reported_name, message_text, created_at
+          FROM message_reports
+          WHERE farm_id = ${authContext.farmId} AND resolved_at IS NULL
+          ORDER BY created_at DESC
+          LIMIT 100
+        `;
+        return json({ ok: true, reports });
+      }
+
+      // DELETE /api/reports/:id   (admin only)   Marks a report as dealt with.
+      const adminReportMatch = pathname.match(/^\/api\/reports\/([^/]+)$/);
+      if (adminReportMatch && request.method === "DELETE") {
+        if (authContext.role !== "admin") {
+          return json({ ok: false, error: "Admin access required" }, 403);
+        }
+        await ensureAppTables(sql);
+        await sql`
+          UPDATE message_reports SET resolved_at = NOW()
+          WHERE id::text = ${decodeURIComponent(adminReportMatch[1])}
+            AND farm_id = ${authContext.farmId}
+        `;
+        return json({ ok: true });
       }
 
       // ================================================================
@@ -998,7 +1409,7 @@ if (pathname.startsWith("/api/")) {
             if (!isUuid(id)) return json({ ok: false, error: "Invalid item id" }, 400);
 
             const brandNumber = String(body.brand_number || "").trim().slice(0, 40);
-            if (!brandNumber) return json({ ok: false, error: "Brand number is required" }, 400);
+            if (!brandNumber) return json({ ok: false, error: "A number is required" }, 400);
 
             const inserted = await sql`
               INSERT INTO pasture_note_items (
@@ -1045,7 +1456,7 @@ if (pathname.startsWith("/api/")) {
               if (body.brand_number !== undefined) {
                 brandNumber = String(body.brand_number || "").trim().slice(0, 40);
                 if (!brandNumber) {
-                  return json({ ok: false, error: "Brand number is required" }, 400);
+                  return json({ ok: false, error: "A number is required" }, 400);
                 }
                 if (item.calf_id && brandNumber !== item.brand_number) {
                   return json(
@@ -1222,6 +1633,8 @@ if (pathname === "/invite-accept" && request.method === "POST") {
     );
   }
 
+  if (body.accept_terms === true) await ensureAppTables(sql);
+
   const displayName = String(
     body.display_name || auth.name || auth.email || "User"
   ).trim().slice(0, 100) || "User";
@@ -1267,6 +1680,10 @@ if (pathname === "/invite-accept" && request.method === "POST") {
 
   if (!inserted.length) {
     return json({ ok: false, error: "Invite is no longer available" }, 409);
+  }
+
+  if (body.accept_terms === true) {
+    await sql`UPDATE farm_members SET terms_accepted_at = NOW() WHERE id = ${memberId}`;
   }
 
   return json(
@@ -2184,7 +2601,7 @@ if (pathname === "/auth-test" && request.method === "GET") {
           return json(
             {
               ok: false,
-              error: "brand_number is required",
+              error: "A number is required",
             },
             400
           );
@@ -2202,7 +2619,7 @@ if (pathname === "/auth-test" && request.method === "GET") {
           return json(
             {
               ok: false,
-              error: "A cow with that brand number already exists",
+              error: "A cow with that number already exists",
             },
             409
           );
@@ -2361,7 +2778,7 @@ if (pathname === "/auth-test" && request.method === "GET") {
           return json(
             {
               ok: false,
-              error: "brand_number is required",
+              error: "A number is required",
             },
             400
           );
@@ -2380,7 +2797,7 @@ if (pathname === "/auth-test" && request.method === "GET") {
           return json(
             {
               ok: false,
-              error: "A cow with that brand number already exists",
+              error: "A cow with that number already exists",
             },
             409
           );
@@ -3261,6 +3678,8 @@ if (ownerId) {
           return json({ ok: false, error: "No farm found" }, 404);
         }
 
+        // Leave out people this user blocked and messages they reported.
+        await ensureAppTables(sql);
         const messages = await sql`
           SELECT
             id,
@@ -3269,8 +3688,19 @@ if (ownerId) {
             message_text,
             photo_url,
             created_at
-          FROM farm_messages
+          FROM farm_messages m
           WHERE farm_id = ${farm.id}
+            AND NOT EXISTS (
+              SELECT 1 FROM user_blocks b
+              WHERE b.farm_id = m.farm_id
+                AND b.blocker_id = ${authContext.userId}
+                AND b.blocked_id = m.auth_user_id::text
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM message_reports r
+              WHERE r.message_id = m.id::text
+                AND r.reporter_id = ${authContext.userId}
+            )
           ORDER BY created_at ASC, id ASC
         `;
 
@@ -3279,8 +3709,7 @@ if (ownerId) {
 
       // --------------------------------
       // POST /api/messages
-      // Text messages only for now.
-      // Shared photo storage will be added separately.
+      // Text messages. Photos use /api/messages/photo below.
       // --------------------------------
       if (pathname === "/api/messages" && request.method === "POST") {
         const farm = await getFarm();

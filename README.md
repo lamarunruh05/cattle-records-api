@@ -1,16 +1,12 @@
 # Cattle Records API
 
-Cloudflare Worker for Cattle Records.
+Cloudflare Worker behind the Cattle Records app. Data is in Neon Postgres,
+chat photos are in the private R2 bucket `cattle-records-photos`.
 
-Keep the Neon connection string in Cloudflare as a secret named `DATABASE_URL`.
-Do not add the connection string to this repository.
+Secrets kept in Cloudflare, never in this repository:
 
-Current test endpoints:
-- `/`
-- `/health`
+- `DATABASE_URL` - Neon connection string
+- `VAPID_PRIVATE_KEY` - Farm Chat push notifications
 
-Both test the Neon connection and return the farm record.
-
-For Cloudflare Git integration, use:
-- Deploy command: `npx wrangler deploy`
-API deployment enabled. 
+Pushing to `main` deploys the Worker (`.github/workflows/deploy.yml`).
+`/health` checks that the database connection works.
